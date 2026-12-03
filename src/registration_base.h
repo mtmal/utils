@@ -41,25 +41,51 @@ public:
     /**
      * Constructor which initialises recursive mutex.
      */
-    RegistrationBase()
+    RegistrationBase() : mNotifyDepth(0), mHasHoles(false), mSelf(nullptr)
     {
         pthread_mutexattr_t attr;
         pthread_mutexattr_init(&attr);
         pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
         pthread_mutex_init(&mLock, &attr);
+        pthread_mutexattr_destroy(&attr);
     }
+
+    RegistrationBase(const RegistrationBase&) = delete;
+    RegistrationBase& operator=(const RegistrationBase&) = delete;
 
 
     /**
-     * Restructor that unregisters all RegisterTo instances from itself.
+     * Destructor that unregisters all RegisterTo instances from itself.
+     * @note derived classes that can be notified from another thread should call unregisterAll()
+     * in their own destructor, because by the time this base destructor runs the derived part
+     * is already destroyed and a concurrent notification would call into a half-destroyed object.
      */
     virtual ~RegistrationBase()
     {
-        for (RegisterTo* item : mItems)
-        {
-            item->unregisterFrom(static_cast<Derived*>(this));
-        }
+        unregisterAll();
         pthread_mutex_destroy(&mLock);
+    }
+
+    /**
+     * Unregisters all items from this class (and this class from all items).
+     */
+    void unregisterAll()
+    {
+        std::vector<RegisterTo*> items;
+        {
+            ScopedLock lock(mLock);
+            // Take the list out first: the handshake in item->unregisterFrom() calls back into
+            // this->unregisterFrom(), which must not modify a vector we are iterating over.
+            items.swap(mItems);
+            mHasHoles = false;
+        }
+        for (RegisterTo* item : items)
+        {
+            if (nullptr != item)
+            {
+                item->unregisterFrom(mSelf);
+            }
+        }
     }
 
     /**
@@ -72,6 +98,9 @@ public:
         ScopedLock lock(mLock);
         if (std::find(mItems.begin(), mItems.end(), item) == mItems.end())
         {
+            // Remember our derived address while the object is fully alive: in the destructor
+            // the dynamic type is already the base, so we must not downcast there.
+            mSelf = static_cast<Derived*>(this);
             mItems.push_back(item);
             // handshake. Make sure item knows we are registering.
             item->registerTo(static_cast<Derived*>(this));
@@ -89,7 +118,17 @@ public:
         auto it = std::find(mItems.begin(), mItems.end(), item);
         if (it != mItems.end())
         {
-            mItems.erase(it);
+            if (mNotifyDepth > 0)
+            {
+                // We are inside a notification loop (e.g. a listener unregistering from its own
+                // update()). Erasing would invalidate the loop, so leave a hole and compact later.
+                *it = nullptr;
+                mHasHoles = true;
+            }
+            else
+            {
+                mItems.erase(it);
+            }
             // handshake. Make sure item knows we are unregistering.
             item->unregisterFrom(static_cast<Derived*>(this));
         }
@@ -100,4 +139,24 @@ protected:
     std::vector<RegisterTo*> mItems;
     /** Lock for accessing the list of items. */
     mutable pthread_mutex_t mLock;
+    /** Depth of nested notification loops currently iterating over mItems (guarded by mLock). */
+    mutable int mNotifyDepth;
+    /** True if mItems contains nullptr entries left by unregistration during notification. */
+    mutable bool mHasHoles;
+    /** This object as Derived*, captured on registration (see registerTo). */
+    Derived* mSelf;
+
+    /**
+     * Removes nullptr entries left by unregistration during a notification loop.
+     * Must be called with mLock held and only when mNotifyDepth is zero.
+     */
+    void compactItems() const
+    {
+        if (mHasHoles)
+        {
+            std::vector<RegisterTo*>& items = const_cast<std::vector<RegisterTo*>&>(mItems);
+            items.erase(std::remove(items.begin(), items.end(), nullptr), items.end());
+            mHasHoles = false;
+        }
+    }
 };

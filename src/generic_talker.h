@@ -79,9 +79,19 @@ protected:
         if (isTalking())
         {
             ScopedLock lock(this->mLock);
-            for (GenericListener<Args...>* listener : this->mItems)
+            ++this->mNotifyDepth;
+            // Index-based loop: a listener may register or unregister from inside update().
+            for (size_t i = 0; i < this->mItems.size(); ++i)
             {
-                listener->update(data...);
+                GenericListener<Args...>* listener = this->mItems[i];
+                if (nullptr != listener)
+                {
+                    listener->update(data...);
+                }
+            }
+            if (0 == --this->mNotifyDepth)
+            {
+                this->compactItems();
             }
         }
     }

@@ -24,7 +24,7 @@
 
 #include <pthread.h>
 
-class ScopedLock
+class ScopedLock final
 {
 public:
     /**
@@ -36,10 +36,13 @@ public:
         pthread_mutex_lock(&mLock);
     };
 
+    ScopedLock(const ScopedLock&) = delete;
+    ScopedLock& operator=(const ScopedLock&) = delete;
+
     /**
      * Basic destructor, unlocks the mutex.
      */
-    virtual ~ScopedLock()
+    ~ScopedLock()
     {
         pthread_mutex_unlock(&mLock);
     };

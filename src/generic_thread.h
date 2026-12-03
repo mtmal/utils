@@ -33,7 +33,7 @@ public:
     /**
      * Basic class constructor.
      */
-    GenericThread() : mThread(0)
+    GenericThread() : mThread(0), mStarted(false)
     {
         pthread_mutex_init(&mMutex, nullptr);
         sem_init(&mSemaphore, 0, 0);
@@ -42,6 +42,8 @@ public:
 
     /**
      * Class destructor that stops the thread. It does not call the thread cancellation nor process any thread-generated outputs.
+     * @note derived classes should call stopThread() in their own destructor: when this base destructor
+     * runs, the derived object (which threadBody() uses) is already destroyed.
      */
     virtual ~GenericThread()
     {
@@ -52,30 +54,58 @@ public:
 
     /**
      * Starts the thread.
+     *  @return true if the thread was started, false if it failed or was already started
+     *          (call stopThread() before starting it again).
      */
     bool startThread()
     {
-        bool retVal = (0 == pthread_create(&mThread, nullptr, GenericThread::startThread, static_cast<Derived*>(this)));
-        mRun.store(retVal, std::memory_order_release);
-        return retVal;
+        if (mStarted)
+        {
+            return false;
+        }
+        // Set the flag before the thread exists, so threadBody() never sees isRunning() == false
+        // just because it was scheduled before this function returned.
+        mRun.store(true, std::memory_order_release);
+        mStarted = (0 == pthread_create(&mThread, nullptr, GenericThread::startThread, static_cast<Derived*>(this)));
+        if (!mStarted)
+        {
+            mRun.store(false, std::memory_order_release);
+        }
+        return mStarted;
     }
 
     /**
-     * Stops the thread and returns any data it may have created.
+     * Stops the thread and returns any data it may have created. It also posts mSemaphore once,
+     * so a threadBody() blocked in sem_wait(&mSemaphore) wakes up and can see isRunning() == false.
      *  @param force a flag to indicate if the termination should be forced by cancelling the thread.
-     *  @param[out] threadReturn data returned by the thread. nullptr assumes no return data.
+     *  @param[out] threadReturn if not nullptr, receives the value returned by the thread.
+     *  @note when called from the thread itself it only clears the running flag and returns.
      */
-    void stopThread(const bool force = false, void* threadReturn = nullptr)
+    void stopThread(const bool force = false, void** threadReturn = nullptr)
     {
         mRun.store(false, std::memory_order_release);
-        if (mThread > 0)
+        if (mStarted && pthread_equal(pthread_self(), mThread))
         {
+            // Called from inside threadBody() (e.g. from a listener callback): a thread cannot
+            // join itself, so only request the stop. The owner must call stopThread() again
+            // from another thread to join it.
+            return;
+        }
+        if (mStarted)
+        {
+            sem_post(&mSemaphore);
             if (force)
             {
                 pthread_cancel(mThread);
             }
-            pthread_join(mThread, &threadReturn);
+            pthread_join(mThread, threadReturn);
+            mStarted = false;
             mThread = 0;
+            // Drop any wake-up the thread did not consume, so a restart begins with a clean count.
+            while (0 == sem_trywait(&mSemaphore))
+            {
+                ;
+            }
         }
     }
 
@@ -108,4 +138,6 @@ private:
     pthread_t mThread;
     /** A flag indicating if the thread is running. */
     std::atomic<bool> mRun;
+    /** True between a successful startThread() and the matching stopThread(). */
+    bool mStarted;
 };

@@ -17,3 +17,6 @@ target_link_libraries(test_listeners pthread)
 
 add_executable(test_thread tests/test_thread.cpp)
 target_link_libraries(test_thread pthread)
+
+add_executable(test_registration tests/test_registration.cpp)
+target_link_libraries(test_registration pthread)
